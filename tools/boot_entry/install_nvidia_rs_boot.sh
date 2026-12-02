@@ -52,27 +52,61 @@ EOF
 systemctl daemon-reload
 systemctl enable nvidia-rs-boot.service >/dev/null 2>&1 || true
 
-# --- 3. clone loader entry for the running kernel ---
-ESP=/boot
-ENTRIES="$ESP/loader/entries"
-[ -d "$ENTRIES" ] || { echo "no $ENTRIES (not systemd-boot?)"; exit 1; }
+# --- 3. boot entry: systemd-boot or Limine ---
+BLK="module_blacklist=nvidia,nvidia_modeset,nvidia_drm,nvidia_uvm nv_rs.boot=1"
+ENTRIES="/boot/loader/entries"
 
-# newest entry file mentioning the running kernel
-src=$(grep -l "linux" "$ENTRIES"/*.conf 2>/dev/null | xargs grep -l "/$KVER" 2>/dev/null | head -1)
-[ -n "$src" ] || { echo "no loader entry found for kernel $KVER"; ls "$ENTRIES"; exit 1; }
-dst="$ENTRIES/$(basename "$src" .conf)-nvidia-rs.conf"
+if [ -d "$ENTRIES" ] && ls "$ENTRIES"/*.conf >/dev/null 2>&1; then
+    # systemd-boot: clone the entry file for the running kernel
+    src=$(grep -l "/$KVER" "$ENTRIES"/*.conf 2>/dev/null | head -1)
+    [ -n "$src" ] || { echo "no systemd-boot entry for kernel $KVER"; exit 1; }
+    dst="$ENTRIES/$(basename "$src" .conf)-nvidia-rs.conf"
+    {
+        while IFS= read -r line; do
+            case "$line" in
+                title=*)    echo "title=CachyOS Linux (nvidia_rs rust driver)";;
+                options=*)  echo "$line $BLK";;
+                *) echo "$line";;
+            esac
+        done < "$src"
+    } > "$dst"
+    echo "created $dst"
+elif [ -f /boot/limine.conf ]; then
+    # Limine: clone the //linux-cachyos subentry for the running kernel into a
+    # new opt-in top-level entry, inside a marker block so re-runs replace it.
+    CONF=/boot/limine.conf
+    [ -f "$CONF.nv-rs.bak" ] || cp "$CONF" "$CONF.nv-rs.bak"
 
-{
-    while IFS= read -r line; do
-        case "$line" in
-            title=*)  echo "title=CachyOS Linux (nvidia_rs rust driver)";;
-            options=*) echo "$line module_blacklist=nvidia,nvidia_modeset,nvidia_drm,nvidia_uvm nv_rs.boot=1";;
-            *) echo "$line";;
-        esac
-    done < "$src"
-} > "$dst"
+    sub=$(awk -v kver="$KVER" '
+      { lines[NR]=$0 }
+      END {
+        kline=0
+        for (i=NR;i>=1;i--) if (lines[i] ~ "comment: Kernel version: " kver) { kline=i; break }
+        if (!kline) exit 1
+        s=kline
+        while (s>0 && lines[s] !~ /^[[:space:]]*\/\// && lines[s] !~ /### This kernel entry/) s--
+        e=kline
+        while (e<NR && lines[e+1] !~ /^[[:space:]]*$/ && lines[e+1] !~ /^[[:space:]]*\/\//) e++
+        for (j=s;j<=e;j++) print lines[j]
+      }
+    ' "$CONF") || { echo "no limine subentry for kernel $KVER"; exit 1; }
 
-echo "created $dst"
+    # strip old marker block, then append the new entry
+    awk '/^# nvdriver-rs-begin$/{skip=1} !skip{print} /^# nvdriver-rs-end$/{skip=0}' \
+        "$CONF" > "$CONF.tmp"
+    {
+        echo "# nvdriver-rs-begin"
+        echo "/+nvidia_rs (rust clean-room driver)"
+        echo "  comment: opt-in clean-room NVIDIA driver; stock nvidia blacklisted"
+        echo "  //linux-cachyos-nvidia-rs"
+        printf '%s\n' "$sub" | sed "s|^\(  cmdline:.*\)\$|\1 $BLK|"
+        echo "# nvdriver-rs-end"
+    } >> "$CONF.tmp"
+    mv "$CONF.tmp" "$CONF"
+    echo "added opt-in entry '/+nvidia_rs (rust clean-room driver)' to $CONF (backup: $CONF.nv-rs.bak)"
+else
+    echo "neither systemd-boot entries nor /boot/limine.conf found"; exit 1
+fi
 echo ""
-echo "OK. Reboot, then in the systemd-boot menu pick 'CachyOS Linux (nvidia_rs rust driver)'."
+echo "OK. Reboot and actively select the 'nvidia_rs (rust clean-room driver)' entry."
 echo "Default entries are untouched; booting them uses the stock driver."
