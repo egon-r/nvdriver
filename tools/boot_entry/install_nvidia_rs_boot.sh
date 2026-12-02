@@ -80,16 +80,29 @@ elif [ -f /boot/limine.conf ]; then
     sub=$(awk -v kver="$KVER" '
       { lines[NR]=$0 }
       END {
-        kline=0
-        for (i=NR;i>=1;i--) if (lines[i] ~ "comment: Kernel version: " kver) { kline=i; break }
-        if (!kline) exit 1
-        s=kline
-        while (s>0 && lines[s] !~ /^[[:space:]]*\/\// && lines[s] !~ /### This kernel entry/) s--
-        e=kline
-        while (e<NR && lines[e+1] !~ /^[[:space:]]*$/ && lines[e+1] !~ /^[[:space:]]*\/\//) e++
-        for (j=s;j<=e;j++) print lines[j]
+        found=0
+        for (i=1;i<=NR;i++) {
+          if (lines[i] ~ "comment: Kernel version: " kver) {
+            h=i
+            while (h>0 && lines[h] !~ /^[[:space:]]*\/\//) h--
+            s=h+1
+            e=i
+            while (e<NR && lines[e+1] !~ /^[[:space:]]*$/ && lines[e+1] !~ /^[[:space:]]*\/\//) e++
+            # accept only a LIVE subentry (2-space indent, no limine_history paths),
+            # i.e. skip snapper history clones deeper in the config
+            islive = (h>0 && lines[h] ~ /^  \/\/[^\/]/)
+            hashist = 0
+            for (j=s;j<=e;j++) if (lines[j] ~ /limine_history/) hashist=1
+            if (islive && !hashist) {
+              for (j=s;j<=e;j++) print lines[j]
+              found=1
+              exit
+            }
+          }
+        }
+        if (!found) exit 1
       }
-    ' "$CONF") || { echo "no limine subentry for kernel $KVER"; exit 1; }
+    ' "$CONF") || { echo "no live limine subentry for kernel $KVER"; exit 1; }
 
     # strip old marker block, then append the new entry
     awk '/^# nvdriver-rs-begin$/{skip=1} !skip{print} /^# nvdriver-rs-end$/{skip=0}' \
@@ -99,9 +112,15 @@ elif [ -f /boot/limine.conf ]; then
         echo "/+nvidia_rs (rust clean-room driver)"
         echo "  comment: opt-in clean-room NVIDIA driver; stock nvidia blacklisted"
         echo "  //linux-cachyos-nvidia-rs"
-        printf '%s\n' "$sub" | sed "s|^\(  cmdline:.*\)\$|\1 $BLK|"
+        printf '%s\n' "$sub" | sed "s|^\([[:space:]]*cmdline:.*\)\$|\1 $BLK|"
         echo "# nvdriver-rs-end"
     } >> "$CONF.tmp"
+    # fail closed: never write an entry that lacks the blacklist/cmdline marker
+    # or points at snapper history instead of the live kernel images
+    block=$(sed -n '/^# nvdriver-rs-begin$/,/^# nvdriver-rs-end$/p' "$CONF.tmp")
+    echo "$block" | grep -q 'nv_rs.boot=1' || { echo "ERROR: cmdline marker missing; aborting"; rm -f "$CONF.tmp"; exit 1; }
+    echo "$block" | grep -q 'limine_history' && { echo "ERROR: cloned a snapper-history entry; aborting"; rm -f "$CONF.tmp"; exit 1; }
+    echo "$block" | grep -q 'module_blacklist=' || { echo "ERROR: blacklist missing; aborting"; rm -f "$CONF.tmp"; exit 1; }
     mv "$CONF.tmp" "$CONF"
     echo "added opt-in entry '/+nvidia_rs (rust clean-room driver)' to $CONF (backup: $CONF.nv-rs.bak)"
 else
